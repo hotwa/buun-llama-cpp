@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -347,6 +348,17 @@ llama_context::llama_context(
                     break;
                 }
             }
+        }
+
+        // The DFlash drafter uses a non-causal encode graph plus cross-attention
+        // state injected from the target model. On multi-GPU layer split, CUDA
+        // pipeline parallelism can leave cross-device events in a bad state after
+        // the first speculative cycle on Turing/NVLink systems. Keep multi-GPU
+        // layer offload available, but run the drafter graph without pipeline
+        // event chaining.
+        if (pipeline_parallel && model.arch == LLM_ARCH_DFLASH_DRAFT) {
+            LLAMA_LOG_WARN("%s: disabling pipeline parallelism for DFlash draft model\n", __func__);
+            pipeline_parallel = false;
         }
 
         cparams.pipeline_parallel = pipeline_parallel;
@@ -1006,6 +1018,32 @@ static void dflash_read_tensor(struct ggml_tensor * t, std::vector<float> & dst,
     dflash_read_tensor_to(t, dst.data(), n_floats);
 }
 
+static int dflash_count_gpu_backends(const std::vector<ggml_backend_ptr> & backends) {
+    int n_gpu = 0;
+    for (const auto & backend : backends) {
+        auto * dev = ggml_backend_get_device(backend.get());
+        if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            ++n_gpu;
+        }
+    }
+    return n_gpu;
+}
+
+static bool dflash_use_cpu_tape_replay(
+        const llama_cparams & cparams,
+        const std::vector<ggml_backend_ptr> & backends) {
+    const char * forced = getenv("LLAMA_DFLASH_CPU_TAPE_REPLAY");
+    if (forced) {
+        return atoi(forced) != 0;
+    }
+
+    // GPU tape replay currently builds a single-backend graph on the first GPU.
+    // With layer pipeline parallelism, recurrent state tensors are split across
+    // CUDA devices, so that graph can contain views backed by another GPU and
+    // trip CUDA event synchronization after the first speculative rollback.
+    return cparams.pipeline_parallel && dflash_count_gpu_backends(backends) > 1;
+}
+
 // DFlash eval callback: captures hidden state tensors + tape data during graph execution
 // without modifying the compute graph (zero FP impact on model computation)
 static bool dflash_eval_callback(struct ggml_tensor * t, bool ask, void * user_data) {
@@ -1312,6 +1350,13 @@ void llama_context::allocate_tape_gpu(int n_slots, int max_tokens) {
         return;
     }
 
+    if (dflash_use_cpu_tape_replay(cparams, backends)) {
+        dflash_capture->tapes.clear();
+        LLAMA_LOG_WARN("%s: using CPU DFlash tape capture/replay for multi-GPU pipeline safety\n",
+            __func__);
+        return;
+    }
+
     // find GPU backend
     ggml_backend_t gpu_backend = nullptr;
     for (auto & backend : backends) {
@@ -1451,6 +1496,12 @@ void llama_context::tape_replay(llama_seq_id seq_id, int n_accepted) {
     }
     if (cell_idx < 0) {
         LLAMA_LOG_WARN("%s: no active cell for seq %d\n", __func__, seq_id);
+        return;
+    }
+
+    if (dflash_use_cpu_tape_replay(cparams, backends)) {
+        tape_replay_cpu(mem_recurrent, cell_idx, n_accepted);
+        tape_replay_conv(mem_recurrent, cell_idx, n_accepted, seq_id);
         return;
     }
 
